@@ -3,25 +3,24 @@
 //! This replaces the old `scene.rs`, which recorded a `pathfinder_renderer::scene::Scene`
 //! and let `pathfinder_export` write the SVG — both crates are unused elsewhere and no
 //! longer part of the tree we build against. Every draw call becomes one `<path>` with
-//! an absolute `d` (the transform is applied to the outline first, exactly like the old
+//! an absolute `d` (the transform is applied to the path first, exactly like the old
 //! `outline.transformed(&tr)`), so the file needs no nested groups and no font.
 //!
 //! The view box is measured from what was actually drawn, so the output does not depend
 //! on a size hint being passed in correctly.
 
-use super::bez::{outline_to_bez, stroked_rect};
+use super::bez::{outline_bez, rect_at, rect_path, stroked_rect, symbol_transform};
 use super::{Backend, Cursor, Role};
 use crate::font::{FontContext, MathFont};
 use crate::layout::{LayoutSettings, Style};
 use crate::parser::color::RGBA;
 use crate::render::Renderer;
-use font::{pathfinder_impl::flatten, Font, GlyphId};
-use pathfinder_content::outline::Outline;
-use pathfinder_geometry::{rect::RectF, transform2d::Transform2F, vector::Vector2F};
+use font::{outline_impl::flatten, Font, GlyphId};
+use geom::{kurbo, Affine, AffineF, BezPath};
 
 pub struct SvgBackend {
     body: String,
-    transform: Transform2F,
+    transform: AffineF,
     color: [u8; 4],
     color_stack: Vec<[u8; 4]>,
     bounds: Option<kurbo::Rect>,
@@ -29,10 +28,10 @@ pub struct SvgBackend {
 
 impl SvgBackend {
     pub fn new() -> Self {
-        SvgBackend::with_transform(Transform2F::default())
+        SvgBackend::with_transform(Affine::IDENTITY)
     }
 
-    pub fn with_transform(transform: Transform2F) -> Self {
+    pub fn with_transform(transform: AffineF) -> Self {
         SvgBackend {
             body: String::new(),
             transform,
@@ -42,13 +41,11 @@ impl SvgBackend {
         }
     }
 
-    /// Emit one outline, transformed by `transform`, as a filled `<path>`.
-    fn fill(&mut self, outline: &Outline, transform: Transform2F) {
-        use super::bez::transform_to_affine;
+    /// Emit one path, transformed by `transform`, as a filled `<path>`.
+    fn fill(&mut self, path: &BezPath<f32>, transform: AffineF) {
         use kurbo::Shape;
 
-        let mut bez = outline_to_bez(outline);
-        bez.apply_affine(transform_to_affine(self.transform * transform));
+        let mut bez: kurbo::BezPath = path.transform(self.transform * transform).into();
         let bb = bez.bounding_box();
         if bb.width() > 0.0 || bb.height() > 0.0 {
             self.bounds = Some(match self.bounds {
@@ -65,7 +62,8 @@ impl SvgBackend {
             b
         ));
         if a != 255 {
-            self.body.push_str(&format!(" fill-opacity=\"{}\"", a as f64 / 255.0));
+            self.body
+                .push_str(&format!(" fill-opacity=\"{}\"", a as f64 / 255.0));
         }
         self.body.push_str("/>\n");
     }
@@ -97,16 +95,10 @@ impl Backend for SvgBackend {
             Role::HBox => [200, 0, 0, 255],
             Role::VBox => [0, 0, 200, 255],
         };
-        let outline = stroked_rect(
-            RectF::new(
-                Vector2F::new(pos.x as f32, pos.y as f32),
-                Vector2F::new(width as f32, height as f32),
-            ),
-            0.1,
-        );
+        let path = stroked_rect(rect_at(pos, width, height), 0.1);
         let color_before = self.color;
         self.color = color;
-        self.fill(&outline, Transform2F::default());
+        self.fill(&path, Affine::IDENTITY);
         self.color = color_before;
     }
 
@@ -117,18 +109,13 @@ impl Backend for SvgBackend {
         };
         // The same chain the pathfinder scene used: the look-at transform, then the
         // glyph's position, then the y flip into rex's y-down space, then the font size.
-        let tr = Transform2F::from_translation(Vector2F::new(pos.x as f32, pos.y as f32))
-            * Transform2F::from_scale(Vector2F::new(scale as f32, -scale as f32))
-            * ctx.font_matrix();
-        self.fill(&outline, tr);
+        let tr = symbol_transform(pos, scale, ctx.font_matrix());
+        self.fill(&outline_bez(&outline), tr);
     }
 
     fn rule(&mut self, pos: Cursor, width: f64, height: f64) {
-        let outline = Outline::from_rect(RectF::new(
-            Vector2F::new(pos.x as f32, pos.y as f32),
-            Vector2F::new(width as f32, height as f32),
-        ));
-        self.fill(&outline, Transform2F::default());
+        let path = rect_path(rect_at(pos, width, height));
+        self.fill(&path, Affine::IDENTITY);
     }
 
     fn begin_color(&mut self, RGBA(r, g, b, a): RGBA) {

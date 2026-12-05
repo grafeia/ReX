@@ -1,4 +1,5 @@
 use std::fs;
+use geom::RectExt;
 use rex::{
     render::{BoundsBackend, Renderer, SvgBackend},
     layout::{Grid, Layout, engine, LayoutSettings, Style},

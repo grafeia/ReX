@@ -50,6 +50,7 @@ impl<'f> FontContext<'f> {
         let outline = font.glyph_outline(GlyphId(gid as u32))
             .ok_or(FontError::MissingGlyphGID(gid))?;
         let bbox = outline.bounds();
+        use geom::prelude::*;
         let ll = bbox.lower_left();
         let ur = bbox.upper_right();
 
@@ -61,17 +62,17 @@ impl<'f> FontContext<'f> {
             italics: Length::new(italics, Font),
             attachment: Length::new(attachment, Font),
             bbox: (
-                Length::new(ll.x(), Font),
-                Length::new(ur.y(), Font),
-                Length::new(ur.x(), Font),
-                Length::new(ll.y(), Font),
+                Length::new(ll.x, Font),
+                Length::new(ur.y, Font),
+                Length::new(ur.x, Font),
+                Length::new(ll.y, Font),
             )
         })
     }
     pub fn new(font: &'f MathFont) -> Self {
         use font::Font;
         let math = font.math.as_ref().expect("no MATH tables");
-        let font_units_to_em = Scale::new(font.font_matrix().matrix.m11() as f64, Em, Font);
+        let font_units_to_em = Scale::new(font.font_matrix().m11 as f64, Em, Font);
         let units_per_em = font_units_to_em.inv();
         let constants = Constants::new(&math.constants, font_units_to_em);
 

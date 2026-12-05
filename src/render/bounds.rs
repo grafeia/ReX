@@ -7,24 +7,24 @@
 //! ink. Render once into this, then render again into the real backend with a transform
 //! that fits the box.
 
-use super::bez::outline_to_bez;
+use super::bez::{outline_to_bez, rect_at, symbol_transform};
 use super::{Backend, Cursor, Role};
 use crate::font::MathFont;
 use crate::parser::color::RGBA;
-use font::{pathfinder_impl::flatten, Font, GlyphId};
-use pathfinder_geometry::{rect::RectF, transform2d::Transform2F, vector::Vector2F};
+use font::{outline_impl::flatten, Font, GlyphId};
+use geom::{kurbo, Affine, AffineF, RectF};
 
 pub struct BoundsBackend {
-    transform: Transform2F,
+    transform: AffineF,
     bounds: Option<RectF>,
 }
 
 impl BoundsBackend {
     pub fn new() -> Self {
-        BoundsBackend::with_transform(Transform2F::default())
+        BoundsBackend::with_transform(Affine::IDENTITY)
     }
 
-    pub fn with_transform(transform: Transform2F) -> Self {
+    pub fn with_transform(transform: AffineF) -> Self {
         BoundsBackend {
             transform,
             bounds: None,
@@ -41,7 +41,7 @@ impl BoundsBackend {
             return;
         }
         self.bounds = Some(match self.bounds {
-            Some(b) => b.union_rect(rect),
+            Some(b) => b.union(rect),
             None => rect,
         });
     }
@@ -59,19 +59,12 @@ impl Backend for BoundsBackend {
             Some(outline) => outline,
             None => return,
         };
-        let tr = self.transform
-            * Transform2F::from_translation(Vector2F::new(pos.x as f32, pos.y as f32))
-            * Transform2F::from_scale(Vector2F::new(scale as f32, -scale as f32))
-            * ctx.font_matrix();
-        self.add(outline_to_bez(&outline).transformed_bounds(tr));
+        let tr = self.transform * symbol_transform(pos, scale, ctx.font_matrix());
+        self.add(transformed_bounds(&outline_to_bez(&outline), tr));
     }
 
     fn rule(&mut self, pos: Cursor, width: f64, height: f64) {
-        let rect = pathfinder_content::outline::Outline::from_rect(RectF::new(
-            Vector2F::new(pos.x as f32, pos.y as f32),
-            Vector2F::new(width as f32, height as f32),
-        ));
-        self.add(rect.transformed(&self.transform).bounds());
+        self.add(self.transform.transform_rect(rect_at(pos, width, height)));
     }
 
     fn bbox(&mut self, _pos: Cursor, _width: f64, _height: f64, _role: Role) {
@@ -84,20 +77,14 @@ impl Backend for BoundsBackend {
     fn end_color(&mut self) {}
 }
 
-/// The bounds of `outline` after `transform`, as a pathfinder rect (`RectF` is y-down,
-/// so `min_y`/`max_y` are top/bottom).
-trait TransformedBounds {
-    fn transformed_bounds(&self, transform: Transform2F) -> RectF;
-}
-
-impl TransformedBounds for kurbo::BezPath {
-    fn transformed_bounds(&self, transform: Transform2F) -> RectF {
-        let mut path = self.clone();
-        path.apply_affine(super::bez::transform_to_affine(transform));
-        let bb = kurbo::Shape::bounding_box(&path);
-        RectF::from_points(
-            Vector2F::new(bb.x0 as f32, bb.y0 as f32),
-            Vector2F::new(bb.x1 as f32, bb.y1 as f32),
-        )
-    }
+/// The box `path` covers after `transform`, as a rect (`RectF` is y-down, so `y0`/`y1`
+/// are top/bottom).
+fn transformed_bounds(path: &kurbo::BezPath, transform: AffineF) -> RectF {
+    let mut path = path.clone();
+    path.apply_affine(transform.into());
+    let bb = kurbo::Shape::bounding_box(&path);
+    RectF::from_points(
+        geom::PointF::new(bb.x0 as f32, bb.y0 as f32),
+        geom::PointF::new(bb.x1 as f32, bb.y1 as f32),
+    )
 }

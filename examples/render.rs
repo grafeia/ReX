@@ -18,6 +18,7 @@ use std::process::ExitCode;
 use rex::font::FontContext;
 use rex::layout::{LayoutSettings, Style};
 use rex::render::{BoundsBackend, Renderer, SvgBackend};
+use geom::RectExt;
 
 const PAD: f64 = 8.0;
 /// The type size the layout is computed at, in layout units per em.
@@ -68,9 +69,9 @@ fn main() -> ExitCode {
     renderer.render(&layout, &mut probe);
     let bb = probe
         .bounds()
-        .unwrap_or(pathfinder_geometry::rect::RectF::new(
-            pathfinder_geometry::vector::Vector2F::zero(),
-            pathfinder_geometry::vector::Vector2F::new(1.0, 1.0),
+        .unwrap_or(geom::RectF::from_origin_size(
+            geom::PointF::new(0.0, 0.0),
+            geom::Size::new(1.0, 1.0),
         ));
     let (x0, y0) = (bb.min_x() as f64, bb.min_y() as f64);
     let (w_units, h_units) = (bb.width() as f64, bb.height() as f64);

@@ -8,12 +8,12 @@
 //! glyph transform, so a scene is in rex's y-down layout space, with `(0, 0)` at the
 //! start of the first line and `1.0` one em of type size.
 
-use super::bez::{outline_to_bez, stroked_rect, transform_to_affine};
+use super::bez::{outline_to_bez, rect_at, stroked_rect, symbol_transform, transform_to_affine};
 use super::{Backend, Cursor, Role};
 use crate::font::MathFont;
 use crate::parser::color::RGBA;
-use font::{pathfinder_impl::flatten, Font, GlyphId};
-use pathfinder_geometry::{rect::RectF, transform2d::Transform2F, vector::Vector2F};
+use font::{outline_impl::flatten, Font, GlyphId};
+use geom::AffineF;
 use vello::kurbo::{Affine, BezPath};
 use vello::peniko::color::{AlphaColor, Srgb};
 use vello::peniko::Fill;
@@ -28,10 +28,10 @@ pub struct VelloBackend {
 
 impl VelloBackend {
     pub fn new() -> Self {
-        VelloBackend::with_transform(Transform2F::default())
+        VelloBackend::with_transform(AffineF::IDENTITY)
     }
 
-    pub fn with_transform(transform: Transform2F) -> Self {
+    pub fn with_transform(transform: AffineF) -> Self {
         VelloBackend {
             scene: Scene::new(),
             transform: transform_to_affine(transform),
@@ -66,16 +66,10 @@ impl Backend for VelloBackend {
             Role::HBox => (200, 0, 0),
             Role::VBox => (0, 0, 200),
         };
-        let outline = stroked_rect(
-            RectF::new(
-                Vector2F::new(pos.x as f32, pos.y as f32),
-                Vector2F::new(width as f32, height as f32),
-            ),
-            0.1,
-        );
+        let path = stroked_rect(rect_at(pos, width, height), 0.1);
         let color_before = self.color;
         self.color = AlphaColor::from_rgba8(r, g, b, 255);
-        self.fill(outline_to_bez(&outline), Affine::IDENTITY);
+        self.fill(path.into(), Affine::IDENTITY);
         self.color = color_before;
     }
 
@@ -84,9 +78,7 @@ impl Backend for VelloBackend {
             Some(outline) => outline,
             None => return,
         };
-        let tr = Transform2F::from_translation(Vector2F::new(pos.x as f32, pos.y as f32))
-            * Transform2F::from_scale(Vector2F::new(scale as f32, -scale as f32))
-            * ctx.font_matrix();
+        let tr = symbol_transform(pos, scale, ctx.font_matrix());
         self.fill(outline_to_bez(&outline), transform_to_affine(tr));
     }
 
