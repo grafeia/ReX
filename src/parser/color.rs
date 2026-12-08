@@ -7,10 +7,10 @@ impl RGBA {
         self.3 != 0xff
     }
     pub fn from_name(name: &str) -> Option<RGBA> {
-        match COLOR_MAP.binary_search_by_key(&name, |&(name, color)| name) {
-            Ok(idx) => Some(COLOR_MAP[idx].1),
-            _ => None
-        }
+        // `COLOR_MAP` is not sorted (the sixteen basic CSS names come first, then the
+        // extended list alphabetically), so a binary search would miss most of them:
+        // `\color{red}` was rejected for that reason.
+        COLOR_MAP.iter().find(|&&(n, _)| n == name).map(|&(_, color)| color)
     }
 }
 
