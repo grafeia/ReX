@@ -56,8 +56,14 @@ fn main() -> ExitCode {
     renderer.debug = debug;
     let layout = match renderer.layout(tex, LayoutSettings::new(&ctx, FONT_SIZE, Style::Display)) {
         Ok(layout) => layout,
+        // A parse error knows where in the input it is, so show that line with
+        // the offending text underlined instead of a debug dump.
+        Err(rex::Error::Parse(e)) => {
+            eprintln!("{}", rex::format_error(tex, &e));
+            return ExitCode::FAILURE;
+        }
         Err(e) => {
-            eprintln!("cannot lay out {:?}: {:?}", tex, e);
+            eprintln!("cannot lay out {:?}: {}", tex, e);
             return ExitCode::FAILURE;
         }
     };

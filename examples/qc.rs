@@ -21,10 +21,21 @@ const SAMPLES: &[&str] = &[
 ];
 
 
-fn main() {
+fn main() -> std::process::ExitCode {
     env_logger::init();
 
-    let samples: Vec<_> = SAMPLES.iter().cloned().map(|tex| parse(dbg!(tex)).unwrap()).collect();
+    // A sample that does not parse is reported with its line and underlined range,
+    // and the run fails: this example exists to check that everything parses.
+    let mut samples = Vec::new();
+    for tex in SAMPLES {
+        match parse(dbg!(tex)) {
+            Ok(node) => samples.push(node),
+            Err(e) => {
+                eprintln!("{}", rex::format_error(tex, &e));
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
 
     // Fonts: the paths given on the command line, else everything in `fonts/`.
     let mut paths: Vec<std::path::PathBuf> = std::env::args().skip(1).map(Into::into).collect();
@@ -52,8 +63,12 @@ fn main() {
         let layout_settings = LayoutSettings::new(&ctx, 10.0, Style::Display);
 
         let name = format!("\\mathtt{{{}}}", path.file_name().unwrap().to_str().unwrap());
-        if let Ok(node) = engine::layout(&parse(&name).unwrap(), layout_settings).map(|l| l.as_node()) {
-            grid.insert(row, 0, node);
+        // The label is generated from a file name, so it is not guaranteed to parse;
+        // a label that does not is simply left out.
+        if let Ok(parsed) = parse(&name) {
+            if let Ok(node) = engine::layout(&parsed, layout_settings).map(|l| l.as_node()) {
+                grid.insert(row, 0, node);
+            }
         }
         for (column, sample) in samples.iter().enumerate() {
             if let Ok(node) = engine::layout(sample, layout_settings).map(|l| l.as_node()) {
@@ -99,4 +114,6 @@ fn main() {
         fs::write("qc.png", &png).unwrap();
         println!("qc.png: {}x{} px, {} bytes", w_px, h_px, png.len());
     }
+
+    std::process::ExitCode::SUCCESS
 }
