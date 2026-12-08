@@ -162,8 +162,9 @@ sit next to the tag:
 {"kind":{"type":"unrecognized_command","name":"foo","span":{"start":10,"end":14}},"span":{"start":10,"end":14}}
 ```
 
-That is the same `x = \frac{\foo}{2}`: the range is the `\foo` in it, and the kind
-carries the name as well as its span, so a caller need not parse the text back out.
+The JSON above is for that same `x = \frac{\foo}{2}`: the range is the `\foo` in
+it, and the kind carries the name as well as the span, so a caller does not have
+to parse the message to get the facts back.
 
 `ParseError::to_json()` gives that in one line, `to_json_pretty()` with
 indentation. `Error::to_json()` wraps it as `{"parse": {...}}`, or
