@@ -257,6 +257,11 @@ pub enum ParseErrorKind {
     /// `\limits` / `\nolimits` did not follow an operator.
     LimitsMustFollowOperator(NameInfo),
     /// A required macro argument was not there.
+    ///
+    /// The error points at the token that was found where the argument should
+    /// have been (`\frac x`, the `x`), or at an empty span at the end of the
+    /// input when the input ended there (`\frac`); the command's own span is in
+    /// `MissingArgument::command_span`, never in the error span.
     RequiredMacroArg(MissingArgument),
     /// A group was opened with `{` and never closed.
     NoClosingBracket,
