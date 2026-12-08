@@ -1,23 +1,20 @@
 extern crate rex;
-
-#[macro_use]
-extern crate serde_derive;
 extern crate serde_yaml;
-extern crate bincode;
 
-use std::convert::AsRef;
-use std::path::Path;
 use std::collections::BTreeMap;
+use std::convert::AsRef;
 use std::fs::File;
 use std::io::BufReader;
+use std::path::Path;
 
-use rex::Renderer;
+use serde_derive::{Deserialize, Serialize};
+
+use rex::font::FontContext;
+use rex::render::Renderer;
 
 mod common;
-use common::debug_render::DebugRenderer;
 use common::debug_render::Equation;
-use common::debug_render::Object;
-use common::svg_diff;
+use common::html_diff;
 
 const LAYOUT_YAML: &str = "tests/data/layout.yaml";
 const LAYOUT_HTML: &str = "tests/out/layout.html";
@@ -37,95 +34,69 @@ struct Category {
 fn collect_tests<P: AsRef<Path>>(path: P) -> Tests {
     let file = File::open(path.as_ref()).expect("failed to open test collection");
     let reader = BufReader::new(file);
-    let tests: Tests = serde_yaml::from_reader(reader).expect("failed to parse test collection");
-
-    tests
+    serde_yaml::from_reader(reader).expect("failed to parse test collection")
 }
 
-fn load_history<P: AsRef<Path>>(path: P) -> Vec<Equation> {
-    let file = File::open(path.as_ref()).expect("failed to open test collection");
-    let mut reader = BufReader::new(file);
-    let tests: Vec<Equation> = bincode::deserialize_from(&mut reader)
-        .expect("failed to load historical test results");
-
-    tests
-}
-
-fn render_tests(tests: Tests) -> Vec<Equation> {
-    let renderer = DebugRenderer::default();
+fn render_tests(tests: &Tests, ctx: &FontContext) -> Vec<Equation> {
+    let renderer = Renderer::new();
     let mut equations: Vec<Equation> = Vec::new();
     for (category, collection) in tests.0.iter() {
         for snippets in collection {
             for equation in &snippets.snippets {
-                let mut canvas: Vec<Object> = Vec::new();
-                renderer
-                    .render_to(&mut canvas, equation)
-                    .expect("failed to parse tex");
                 let description = format!("{}: {}", category, snippets.description);
-                equations.push(Equation {
-                                   tex: equation.to_string(),
-                                   description: description,
-                                   width: renderer.width.take(),
-                                   height: renderer.height.take(),
-                                   render: canvas,
-                               });
+                equations.push(common::record(&renderer, ctx, equation, description));
             }
         }
     }
-
     equations
-}
-
-fn equation_diffs(old: &[Equation], new: &[Equation]) -> Vec<(Equation, Equation)> {
-    if old.len() != new.len() {
-        panic!("Detected a change in the number of tests. Please be sure to run \
-               `cargo test --test layout -- --ignored` to update the tests first.\n\
-               Note: This should only be done before there are any changes which can alter \
-               the result of a test.");
-    }
-
-    let mut diff: Vec<(Equation, Equation)> = Vec::new();
-    for (left, right) in old.iter().zip(new.iter()) {
-        if left != right {
-            diff.push((left.clone(), right.clone()));
-        }
-    }
-
-    diff
 }
 
 #[test]
 fn layout() {
-    let tests = collect_tests(LAYOUT_YAML);
-    let rendered = render_tests(tests);
-    let history = load_history(LAYOUT_BINCODE);
-    let diff = equation_diffs(&history, &rendered);
+    let (font, font_data) = match common::test_font("layout") {
+        Some(font) => font,
+        None => return,
+    };
+    let ctx = FontContext::new(&font);
 
-    if diff.len() != 0 {
+    let tests = collect_tests(LAYOUT_YAML);
+    let rendered = render_tests(&tests, &ctx);
+    let history = common::load_baseline(LAYOUT_BINCODE, &font_data);
+    let diff = common::equation_diffs(&history, &rendered).unwrap_or_else(|()| {
+        panic!(
+            "Detected a change in the number of tests. Please be sure to run \
+             `cargo test --test layout -- --ignored` to update the tests first.\n\
+             Note: This should only be done before there are any changes which can alter \
+             the result of a test."
+        )
+    });
+
+    if !diff.is_empty() {
         let count = diff.len();
-        svg_diff::write_diff(LAYOUT_HTML, diff);
-        panic!("Detected {} formula changes. \
-                Please review the changes in `{}`",
-               count,
-               LAYOUT_HTML);
+        html_diff::write(LAYOUT_HTML, diff);
+        panic!(
+            "Detected {} formula changes. Please review the changes in `{}`",
+            count, LAYOUT_HTML
+        );
     }
 }
 
 #[test]
 #[ignore]
 fn save_layout() {
-    use std::io::BufWriter;
-    use common::svg;
+    let (font, font_data) = match common::test_font("save_layout") {
+        Some(font) => font,
+        None => return,
+    };
+    let ctx = FontContext::new(&font);
 
     // Load the tests in yaml, and render it to bincode
     let tests = collect_tests(LAYOUT_YAML);
-    let rendered = render_tests(tests);
+    let rendered = render_tests(&tests, &ctx);
 
-    let out = File::create(LAYOUT_BINCODE).expect("failed to create bincode file for layout tests");
-    let mut writer = BufWriter::new(out);
-    bincode::serialize_into(&mut writer, &rendered)
-        .expect("failed to serialize tex results to bincode");
+    let refused = rendered.iter().filter(|eq| eq.error.is_some()).count();
+    println!("{} formulas, {} refused by the layout", rendered.len(), refused);
 
-    // With new tests, create a new html
-    svg::write(LAYOUT_HTML, &rendered);
+    common::svg::write(LAYOUT_HTML, &rendered, &font_data);
+    common::save_baseline(LAYOUT_BINCODE, &font_data, rendered);
 }

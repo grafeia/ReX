@@ -1,19 +1,12 @@
 #![allow(non_upper_case_globals)]
 extern crate rex;
-extern crate font_types as font;
 
-#[macro_use]
-extern crate serde_derive;
-extern crate serde_yaml;
-extern crate bincode;
-
-use rex::Renderer;
+use rex::font::FontContext;
+use rex::render::Renderer;
 
 mod common;
-use common::debug_render::DebugRenderer;
 use common::debug_render::Equation;
-use common::debug_render::Object;
-use common::svg_diff;
+use common::html_diff;
 
 static STYLE_HTML: &str = "tests/out/style.html";
 static STYLE_BINCODE: &str = "tests/data/style.bincode";
@@ -48,7 +41,6 @@ fn tex_style(weight: &str, style: &str, content: &str) -> String {
     let size = weight.len() + style.len() + content.len() + 4;
     let mut result = String::with_capacity(size);
 
-
     if weight != "" {
         result += weight;
     }
@@ -70,29 +62,23 @@ fn tex_style(weight: &str, style: &str, content: &str) -> String {
     result
 }
 
-fn render_styles() -> Vec<Equation> {
+fn render_styles(ctx: &FontContext) -> Vec<Equation> {
     // The number of combinations for:
     //  - Upto one weight and upto one sytyle.
     //  - Two weights and upto one style.
     let size = (WEIGHTS.len() + 1) * STYLES.len() * CONTENTS.len();
     let mut vec: Vec<Equation> = Vec::with_capacity(size);
-    let renderer = DebugRenderer::default();
+    let renderer = Renderer::new();
 
     for weight in WEIGHTS {
         for style in STYLES {
             for content in CONTENTS {
                 let tex = tex_style(weight, style, content);
-                let mut canvas: Vec<Object> = Vec::new();
-                renderer
-                    .render_to(&mut canvas, &tex)
-                    .expect("failed to parse tex");
-                vec.push(Equation {
-                             tex: tex,
-                             description: "".to_string(),
-                             width: renderer.width.take(),
-                             height: renderer.height.take(),
-                             render: canvas,
-                         });
+                // Some combinations have no letter in Unicode at all (`\mathbb` over
+                // lowercase, `\mathscr` over a capital that only exists in a few
+                // shapes), so the font has no glyph and the layout refuses them. That
+                // is recorded in the baseline like every other outcome, not skipped.
+                vec.push(common::record(&renderer, ctx, &tex, String::new()));
             }
         }
     }
@@ -102,34 +88,40 @@ fn render_styles() -> Vec<Equation> {
 
 #[test]
 fn style() {
-    let rendered = render_styles();
-    let bincode = common::load_bincode(STYLE_BINCODE);
+    let (font, font_data) = match common::test_font("style") {
+        Some(font) => font,
+        None => return,
+    };
+    let ctx = FontContext::new(&font);
+
+    let rendered = render_styles(&ctx);
+    let bincode = common::load_baseline(STYLE_BINCODE, &font_data);
     let diff = common::equation_diffs(&bincode, &rendered)
         .expect("detected a change in the number of style tests");
 
-    if diff.len() != 0 {
+    if !diff.is_empty() {
         let count = diff.len();
-        svg_diff::write_diff(STYLE_HTML, diff);
-        panic!("Detected {} formula changes. \
-                Please review the changes in `{}`",
-               count,
-               STYLE_HTML);
+        html_diff::write(STYLE_HTML, diff);
+        panic!(
+            "Detected {} formula changes. Please review the changes in `{}`",
+            count, STYLE_HTML
+        );
     }
 }
 
 #[test]
 #[ignore]
 fn save_style() {
-    use std::fs::File;
-    use std::io::BufWriter;
-    use common::svg;
+    let (font, font_data) = match common::test_font("save_style") {
+        Some(font) => font,
+        None => return,
+    };
+    let ctx = FontContext::new(&font);
 
-    let rendered = render_styles();
-    let out = File::create(STYLE_BINCODE).expect("failed to create bincode file for style tests");
-    let mut writer = BufWriter::new(out);
-    bincode::serialize_into(&mut writer, &rendered, bincode::Infinite)
-        .expect("failed to serialize tex results to bincode");
+    let rendered = render_styles(&ctx);
+    let refused = rendered.iter().filter(|eq| eq.error.is_some()).count();
+    println!("{} formulas, {} refused by the layout", rendered.len(), refused);
 
-    // With new tests, create a new html
-    svg::write(STYLE_HTML, &rendered);
+    common::svg::write(STYLE_HTML, &rendered, &font_data);
+    common::save_baseline(STYLE_BINCODE, &font_data, rendered);
 }

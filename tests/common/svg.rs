@@ -1,52 +1,59 @@
-#![allow(dead_code)]
-extern crate rex;
+//! The gallery the `save_*` tests write: every formula of a collection, drawn by the
+//! real SVG backend, so a changed baseline can be looked at rather than only diffed.
 
 use std::io::Write;
 use std::path::Path;
+
+use rex::font::FontContext;
+use rex::layout::{LayoutSettings, Style};
+use rex::render::{Renderer, SvgBackend};
+
 use super::debug_render::Equation;
 
-
-const HEADER: &'static str =
-r##"<!DOCTYPE html>
+const HEADER: &str = r#"<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
     <title>Render Tests</title>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.6.0/themes/prism-okaidia.min.css"/>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.6.0/prism.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.6.0/components/prism-latex.min.js"></script>
+    <style>
+        body { font-family: sans-serif; }
+        figure { display: inline-block; margin: 0.5em 1em; }
+        svg { border: 1px solid #ddd; }
+        pre { background: #f4f4f4; padding: 0.5em; overflow-x: auto; }
+    </style>
 </head>
-<body>"##;
+<body>
+"#;
 
-const END: &'static str = r"</body></html>";
+const END: &str = "</body></html>\n";
 
-fn write_equation<W: Write>(f: &mut W, eq: &Equation) {
-    writeln!(f, "<h2>{}</h2>", eq.description).unwrap();
-    writeln!(f,
-             r#"<pre><code class="language-latex">{}</code></pre>"#,
-             eq.tex)
-            .unwrap();
+/// The type size the gallery is drawn at, in px per em.
+const GALLERY_SIZE: f64 = 48.0;
 
-    let settings = rex::RenderSettings::default()
-        .font_src("rex-xits.otf")
-        .font_size(48);
+pub fn write<P: AsRef<Path>>(path: P, eqs: &[Equation], font_data: &[u8]) {
+    let font = rex::font::parse(font_data).expect("cannot parse the test font");
+    let ctx = FontContext::new(&font);
+    let renderer = Renderer::new();
 
-    writeln!(f,
-             "{}",
-             rex::render::svg::render_to_string(&settings, &eq.tex).unwrap())
-            .unwrap();
-}
+    let out = std::fs::File::create(path.as_ref()).expect("failed to create the gallery html file");
+    let mut writer = std::io::BufWriter::new(out);
 
-pub fn write<P: AsRef<Path>>(path: P, eqs: &[Equation]) {
-    use std::fs::File;
-    use std::io::BufWriter;
-
-    let out = File::create(path.as_ref()).expect("failed to create html file for SVG diff");
-    let mut writer = BufWriter::new(out);
-
-    writer.write(HEADER.as_bytes()).unwrap();
+    writer.write_all(HEADER.as_bytes()).unwrap();
     for eq in eqs {
-        write_equation(&mut writer, eq);
+        writeln!(writer, "<h2>{}</h2>", eq.description).unwrap();
+        writeln!(writer, "<pre><code>{}</code></pre>", eq.tex).unwrap();
+        match renderer.layout(&eq.tex, LayoutSettings::new(&ctx, GALLERY_SIZE, Style::Display)) {
+            Ok(layout) => {
+                let (_, _, width, height) = renderer.size(&layout);
+                writeln!(writer, "<p>{}x{} units</p>", width, height).unwrap();
+                let mut backend = SvgBackend::new();
+                renderer.render(&layout, &mut backend);
+                writeln!(writer, "<figure>{}</figure>", backend.finish()).unwrap();
+            }
+            Err(e) => {
+                writeln!(writer, "<p>failed to lay out: {}</p>", e).unwrap();
+            }
+        }
     }
-    writer.write(END.as_bytes()).unwrap();
+    writer.write_all(END.as_bytes()).unwrap();
 }

@@ -22,3 +22,6 @@ qc.png
 *.html
 callgrind*
 *.rustfmt
+
+# A checkout's own copy of the font the layout tests measure with (see README, "Tests")
+tests/data/math-font.otf

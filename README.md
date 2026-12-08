@@ -172,6 +172,42 @@ indentation. `Error::to_json()` wraps it as `{"parse": {...}}`, or
 offsets into the input, as above; line and column are computed from the input by
 `format_error`, since the error does not carry the input text.
 
+# Tests
+
+`cargo test` runs the unit tests in `src` and four integration tests that need a math
+font with a MATH table:
+
+* `tests/pass_fail.rs` — every snippet in `tests/data/passfail.yaml` under `Pass` has to
+  parse and lay out, every one under `Fail` has to be refused.
+* `tests/layout.rs` — `tests/data/layout.yaml`, laid out and recorded object by object
+  (glyph id, scale, position, rules, colour groups) into `tests/data/layout.bincode`.
+  The test fails when the recording differs from the baseline and writes the old and new
+  objects of every changed formula to `tests/out/layout.html`.
+* `tests/style.rs` — the same for the weight/style matrix, `tests/data/style.bincode`.
+
+The font is not in the repository, so the tests take one from `REX_TEST_FONT`:
+
+```text
+REX_TEST_FONT=fonts/xits.otf cargo test
+```
+
+A checkout may instead keep a copy at `tests/data/math-font.otf` (ignored by git); without
+either the integration tests print that they are skipping and return. Which formulas are
+refused is recorded too: a few `\mathbb`/`\mathscr`/`\mathfrak` combinations have no letter
+in Unicode, so the font has no glyph and the layout refuses them, and the baseline pins
+that as much as it pins the ones that draw.
+
+Glyph ids only mean something in one font, so a baseline carries a fingerprint of the
+font bytes and refuses to be compared against another font, instead of reporting every
+formula as changed. To re-record a baseline after an intended change:
+
+```text
+cargo test -- --ignored          # save_layout, save_style
+```
+
+That rewrites the `.bincode` and the SVG gallery in `tests/out/`. Only do it when the
+change is wanted: the baselines are the record of what the layout produces.
+
 # License
 
 ReX is primarily distributed under the terms of both the MIT license and

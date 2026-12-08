@@ -1,58 +1,63 @@
 extern crate rex;
-#[macro_use]
-extern crate serde_derive;
 extern crate serde_yaml;
 
-use rex::{SVGRenderer, RenderSettings, Renderer};
 use std::fs::File;
 use std::io::BufReader;
-//use std::io::Sink;
 
-type SvgSink<'a> = SVGRenderer<'a, Vec<u8>>;
+use serde_derive::{Deserialize, Serialize};
+
+use rex::font::FontContext;
+use rex::layout::{LayoutSettings, Style};
+use rex::render::Renderer;
+
+mod common;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Tests {
-    #[serde(rename="Pass")]
+    #[serde(rename = "Pass")]
     pass: Vec<String>,
-    #[serde(rename="Fail")]
+    #[serde(rename = "Fail")]
     fail: Vec<String>,
 }
 
+/// Every snippet in `Pass` has to parse and lay out; every one in `Fail` has to be
+/// refused. Both halves run: the `Fail` list was commented out while the parser
+/// panicked on bad input instead of returning an error, which is no longer the case.
 #[test]
 fn pass_fail() {
+    let (font, _font_data) = match common::test_font("pass_fail") {
+        Some(font) => font,
+        None => return,
+    };
+    let ctx = FontContext::new(&font);
+    let renderer = Renderer::new();
+
     let file = File::open("tests/data/passfail.yaml").expect("failed to open passfail yaml");
     let reader = BufReader::new(file);
     let tests: Tests = serde_yaml::from_reader(reader).expect("failed to parse passfail.yaml");
-    let settings = RenderSettings::default();
-    let mut fail = 0;
 
-    for test in tests.pass {
-        match SvgSink::new(&settings).render(&test) {
-            Ok(_) => continue,
-            Err(err) => {
-                println!("Tex: {}", test);
-                println!("Should have passed, failed with: {}", err);
-                fail += 1;
-            }
+    let mut failures = 0;
+    for test in &tests.pass {
+        if let Err(err) = renderer.layout(test, LayoutSettings::new(&ctx, common::FONT_SIZE, Style::Display)) {
+            println!("Tex: {}\nShould have passed, failed with: {}", test, err);
+            failures += 1;
+        }
+    }
+    for test in &tests.fail {
+        if renderer
+            .layout(test, LayoutSettings::new(&ctx, common::FONT_SIZE, Style::Display))
+            .is_ok()
+        {
+            println!("Tex: {}\nShould have failed", test);
+            failures += 1;
         }
     }
 
-    // TODO: We need to stop panicking and pass the errors properly.
-    // TODO: We need to use io::Write instead of fmt::Write for the
-    //       rendering traits.
-    //
-    // for test in tests.fail {
-    //     match SvgSink::new(&settings).render(&test) {
-    //         Err(_) => continue,
-    //         Ok(_) => {
-    //             println!("Tex: {}", test);
-    //             println!("Should have failed");
-    //             fail += 1;
-    //         }
-    //     }
-    // }
-
-    if fail > 0 {
-        panic!("{} Pass/Fail tests failed.", fail);
-    }
+    assert!(
+        failures == 0,
+        "{} Pass/Fail tests failed ({} should pass, {} should fail).",
+        failures,
+        tests.pass.len(),
+        tests.fail.len()
+    );
 }
