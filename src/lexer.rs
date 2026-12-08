@@ -1,7 +1,9 @@
 use std::fmt;
+use std::ops::Range;
+
 use crate::dimensions::Unit;
+use crate::error::{Expected, NameInfo, ParseError, ParseErrorKind, ParseResult, Span, TokenInfo};
 use crate::parser::color::RGBA;
-use crate::error::{ParseError, ParseResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Token<'a> {
@@ -25,31 +27,24 @@ impl<'a> Token<'a> {
         }
     }
 
-    pub fn expect(&self, expected: Token<'a>) -> ParseResult<'a, ()> {
-        if *self == expected {
-            Ok(())
-        } else {
-            Err(ParseError::ExpectedTokenFound(expected, (*self).into()))
+    /// The token as it would be written in the input: `\frac`, `x`, ` `, and
+    /// the empty string for the end of input.
+    pub fn text(self) -> String {
+        match self {
+            Token::Command(name) => format!("\\{}", name),
+            Token::Symbol(c) => c.to_string(),
+            Token::WhiteSpace => " ".to_string(),
+            Token::EOF => String::new(),
         }
-    }
-
-    pub fn expect_command(self, expected: &'static str) -> ParseResult<'a, ()> {
-        self.expect(Token::Command(expected))
-    }
-
-    pub fn expect_symbol(self, expected: char) -> ParseResult<'a, ()> {
-        self.expect(Token::Symbol(expected))
-    }
-
-    pub fn expect_whitespace(self) -> ParseResult<'a, ()> {
-        self.expect(Token::WhiteSpace)
-    }
-
-    pub fn expect_eof(self) -> ParseResult<'a, ()> {
-        self.expect(Token::EOF)
     }
 }
 
+/// The lexer: the input, the token it is on, and where that token is.
+///
+/// Every token carries its byte range (`span()` for `current`, `prev_span()`
+/// for the one before it), whitespace excluded, so the parser can say exactly
+/// which bytes an error is about. `ControlSequence` spans include the
+/// backslash: the span of `\frac` is all four bytes, not just the name.
 #[derive(Clone, Copy, Debug)]
 pub struct Lexer<'a> {
     pub input: &'a str,
@@ -62,6 +57,20 @@ pub struct Lexer<'a> {
 
     /// The token currently being processed.
     pub current: Token<'a>,
+
+    /// The byte range of `current`.
+    current_span: Span,
+
+    /// The byte range of the token before `current`.
+    previous: Span,
+
+    /// The span of the command whose body is being parsed (`\frac` while its
+    /// arguments are read), set by `parser::engine::command` and the other
+    /// places that consume a command that takes arguments.
+    ///
+    /// A parse body reads it into a local before parsing any argument, so that
+    /// a nested command cannot overwrite a span it still needs.
+    pub cmd_span: Span,
 }
 
 impl<'a> Lexer<'a> {
@@ -73,6 +82,9 @@ impl<'a> Lexer<'a> {
             pos: 0,
             prev_pos: 0,
             current: Token::EOF,
+            current_span: Span::empty(0),
+            previous: Span::empty(0),
+            cmd_span: Span::empty(0),
         };
 
         lex.next();
@@ -82,19 +94,129 @@ impl<'a> Lexer<'a> {
     /// Advanced to the next token to be processed, and return it.
     /// This will also modify `Lexer.current`.
     pub fn next(&mut self) -> Token<'a> {
+        self.previous = self.current_span;
         self.prev_pos = self.pos;
-        self.current = match self.next_char() {
+
+        let (token, end) = match self.next_char() {
             Some(c) if c.is_whitespace() => {
                 self.advance_while_whitespace();
-                Token::WhiteSpace
+                (Token::WhiteSpace, self.pos)
             }
             Some('\\') => self.control_sequence(),
-            Some(c) => Token::Symbol(c),
-            None => Token::EOF,
+            Some(c) => (Token::Symbol(c), self.pos),
+            None => (Token::EOF, self.pos),
         };
 
-        debug!("{:?}", self.current);
+        self.current = token;
+        // The end of input is an empty span at the end of the input, so an error
+        // about it prints a caret past the last character instead of under one.
+        self.current_span = if token == Token::EOF {
+            Span::empty(self.input.len())
+        } else {
+            Span::new(self.prev_pos, end)
+        };
+
+        debug!("{:?} at {}", self.current, self.current_span);
         self.current
+    }
+
+    /// The byte range of `current`, whitespace excluded.
+    ///
+    /// A whitespace token spans its whitespace run, the end of input an empty
+    /// range at the end of the input.
+    pub fn span(&self) -> Range<usize> {
+        self.current_span.range()
+    }
+
+    /// The byte range of the token before `current`.
+    pub fn prev_span(&self) -> Range<usize> {
+        self.previous.range()
+    }
+
+    /// `current` as data: its text and its span.
+    pub fn token_info(&self) -> TokenInfo {
+        TokenInfo {
+            text: self.text(self.current_span).to_string(),
+            span: self.current_span,
+        }
+    }
+
+    /// The token before `current` as data.
+    pub fn prev_token_info(&self) -> TokenInfo {
+        TokenInfo {
+            text: self.text(self.previous).to_string(),
+            span: self.previous,
+        }
+    }
+
+    /// An error of this kind about the current token.
+    pub fn error(&self, kind: ParseErrorKind) -> ParseError {
+        ParseError::new(kind, self.current_span)
+    }
+
+    fn text(&self, span: Span) -> &'a str {
+        let start = span.start.min(self.input.len());
+        let end = span.end.min(self.input.len()).max(start);
+        &self.input[start..end]
+    }
+
+    /// The name of the command in `cmd_span`, without the leading backslash.
+    pub fn cmd_name(&self) -> &'a str {
+        if self.cmd_span.is_empty() || self.cmd_span.start >= self.input.len() {
+            ""
+        } else {
+            &self.input[self.cmd_span.start + 1..self.cmd_span.end]
+        }
+    }
+
+    /// The command in `cmd_span`: its name and the span of the whole `\cmd`.
+    pub fn cmd_info(&self) -> NameInfo {
+        NameInfo {
+            name: self.cmd_name().to_string(),
+            span: self.cmd_span,
+        }
+    }
+
+    /// Check that the current token is `expected`. The error carries both
+    /// tokens and the span of the one that was found.
+    pub fn expect(&self, expected: Token<'a>) -> ParseResult<()> {
+        if self.current == expected {
+            Ok(())
+        } else {
+            Err(self.error(ParseErrorKind::ExpectedTokenFound(Expected {
+                expected: expected.text(),
+                found: self.token_info(),
+            })))
+        }
+    }
+
+    pub fn expect_command(&self, expected: &str) -> ParseResult<()> {
+        match self.current {
+            Token::Command(name) if name == expected => Ok(()),
+            _ => Err(self.error(ParseErrorKind::ExpectedTokenFound(Expected {
+                expected: format!("\\{}", expected),
+                found: self.token_info(),
+            }))),
+        }
+    }
+
+    pub fn expect_symbol(&self, expected: char) -> ParseResult<()> {
+        if self.current == Token::Symbol(expected) {
+            Ok(())
+        } else {
+            Err(self.error(ParseErrorKind::ExpectedTokenFound(Expected {
+                expected: expected.to_string(),
+                found: self.token_info(),
+            })))
+        }
+    }
+
+    pub fn expect_whitespace(&self) -> ParseResult<()> {
+        self.expect(Token::WhiteSpace)
+    }
+
+    pub fn expect_eof(&self) -> ParseResult<()> {
+        self.expect(Token::EOF)
     }
 
     /// If the current token being processed from the lexer
@@ -124,16 +246,17 @@ impl<'a> Lexer<'a> {
     /// Lex a control sequence.  This method assumes that
     /// `self.pos` points to the first character after `\`.
     /// The cursor will advance through the control sequence
-    /// name, and consume all whitespace proceeding.  When
-    /// complete `self.pos` will point to the first character
-    /// of the next item to be lexed.
-    fn control_sequence(&mut self) -> Token<'a> {
+    /// name, and consume all whitespace proceeding.  Returns
+    /// the token along with the position just past the name,
+    /// so the token's span keeps the backslash but not the
+    /// whitespace that follows it.
+    fn control_sequence(&mut self) -> (Token<'a>, usize) {
         let start = self.pos;
 
         // The first character is special in that a non-alphabetic
         // character is valid, but will terminate the lex.
         let end = match self.next_char() {
-            None => return Token::EOF,
+            None => return (Token::EOF, self.pos),
             Some(c) if !c.is_alphabetic() => self.pos,
             _ => {
                 // Otherwise Proceed until the first non alphabetic.
@@ -149,44 +272,53 @@ impl<'a> Lexer<'a> {
 
         // Consume all whitespace proceeding a control sequence
         self.advance_while_whitespace();
-        Token::Command(&self.input[start..end])
+        (Token::Command(&self.input[start..end]), end)
     }
 
     /// This method will parse a dimension.  It assumes
     /// that the lexer is currently pointed to the first valid
     /// character in a dimension.  So it may be necessary to
     /// consume_whitespace() prior to using this method.
-    pub fn dimension(&mut self) -> ParseResult<'a, Option<Unit>> {
+    pub fn dimension(&mut self) -> ParseResult<Option<Unit>> {
         // utter crap, rewrite.
         unimplemented!()
     }
 
-    /// Expect to find an {<inner>}, and return <inner>
-    pub fn group(&mut self) -> ParseResult<'a, &'a str> {
+    /// Expect to find an {<inner>}, and return <inner> along with the span of
+    /// the whole `{<inner>}`. An unclosed group fails with `NoClosingBracket`,
+    /// spanning from the `{` to the end of the input.
+    pub fn group(&mut self) -> ParseResult<(&'a str, Range<usize>)> {
         self.consume_whitespace();
-        self.current.expect(Token::Symbol('{'))?;
+        let open = self.current_span.start;
+        self.expect_symbol('{')?;
 
         let start = self.pos;
         let end = match self.input[self.pos..].find('}') {
             Some(pos) => start + pos,
-            None => return Err(ParseError::NoClosingBracket),
+            None => {
+                return Err(ParseError::new(
+                    ParseErrorKind::NoClosingBracket,
+                    Span::new(open, self.input.len()),
+                ))
+            }
         };
 
         // Place cursor immediately after }
         self.pos = end + 1;
         self.next();
-        Ok(&self.input[start..end])
+        Ok((&self.input[start..end], open..end + 1))
     }
 
     /// Match a segment of alphanumeric characters.  This method will
-    /// return an empty string if there are no alphanumeric characters.
-    pub fn alphanumeric(&mut self) -> &'a str {
+    /// return an empty string if there are no alphanumeric characters, and
+    /// always the byte range it consumed.
+    pub fn alphanumeric(&mut self) -> (&'a str, Range<usize>) {
         // This method expects that the next "Token" is a sequence of
         // alphanumerics.  Since `current_char` points at the first
         // non-parsed token, we must check the current Token to proceed.
         let start = match self.current {
-            Token::Symbol(c) if c.is_alphanumeric() => self.pos - c.len_utf8(),
-            _ => return "",
+            Token::Symbol(c) if c.is_alphanumeric() => self.prev_pos,
+            _ => return ("", self.current_span.start..self.current_span.start),
         };
 
         while let Some(c) = self.current_char() {
@@ -195,9 +327,10 @@ impl<'a> Lexer<'a> {
             }
             self.pos += c.len_utf8()
         }
-        let result = &self.input[start..self.pos];
+        let end = self.pos;
+        let result = &self.input[start..end];
         self.next();
-        result
+        (result, start..end)
     }
 
     // Match a valid Color.  A color is defined as either:
@@ -205,7 +338,7 @@ impl<'a> Lexer<'a> {
     //   2. #RRGGBB (that is a # followed by 6 digits)
     //   3. #RRGGBBAA (that is a # followed by 8 digits)
 
-    pub fn color(&mut self) -> ParseResult<'a, RGBA> {
+    pub fn color(&mut self) -> ParseResult<RGBA> {
         unimplemented!()
     }
 
@@ -224,7 +357,6 @@ impl<'a> Lexer<'a> {
     }
 }
 
-
 impl<'a> fmt::Display for Token<'a> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
@@ -238,6 +370,7 @@ impl<'a> fmt::Display for Token<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::ParseErrorKind;
     use crate::lexer::{Lexer, Token};
 
     #[test]
@@ -270,65 +403,89 @@ mod tests {
     #[test]
     fn lex_group() {
         macro_rules! assert_group {
-            ($input:expr, $result:expr) => {
+            ($input:expr, $result:expr, $span:expr) => {
                 let mut l = Lexer::new($input);
-                assert_eq!(l.group(), $result);
+                assert_eq!(l.group(), Ok(($result, $span)));
                 assert!(!(l.current == Token::Symbol('}')));
             }
         }
 
-        assert_group!("{1}", Ok("1"));
-        assert_group!("   {  abc } ", Ok("  abc "));
-        assert_group!("{}", Ok(""));
+        assert_group!("{1}", "1", 0..3);
+        assert_group!("   {  abc } ", "  abc ", 3..11);
+        assert_group!("{}", "", 0..2);
 
         // This doesn't seem correct:
         // assert_group!("{{}}", Ok("{"));
     }
 
     #[test]
+    fn lex_group_without_closing_bracket() {
+        let mut lex = Lexer::new("{x");
+        match lex.group() {
+            Err(err) => {
+                assert_eq!(err.span(), 0..2);
+                assert_eq!(err.kind, ParseErrorKind::NoClosingBracket);
+            }
+            other => panic!("expected an error, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn lex_alphanumeric() {
         macro_rules! assert_alphanumeric {
-            ($input:expr, $result:expr) => {
+            ($input:expr, $result:expr, $span:expr) => {
                 let mut lex = Lexer::new($input);
-                assert_eq!(lex.alphanumeric(), $result);
+                assert_eq!(lex.alphanumeric(), ($result, $span));
             }
         }
 
         // Ends on EOF
-        assert_alphanumeric!("abc", "abc");
-        assert_alphanumeric!("", "");
+        assert_alphanumeric!("abc", "abc", 0..3);
+        assert_alphanumeric!("", "", 0..0);
 
         // Ends on Whitespace
-        assert_alphanumeric!("123 ", "123");
-        assert_alphanumeric!(" 123", "");
+        assert_alphanumeric!("123 ", "123", 0..3);
+        assert_alphanumeric!(" 123", "", 0..0);
 
         // End on Command
-        assert_alphanumeric!(r"\pi2", "");
-        assert_alphanumeric!(r"2\alpha", "2");
+        assert_alphanumeric!(r"\pi2", "", 0..0);
+        assert_alphanumeric!(r"2\alpha", "2", 0..1);
 
         // End on non-alphanumeric
-        assert_alphanumeric!("{abc}", "");
-        assert_alphanumeric!("abc!", "abc");
+        assert_alphanumeric!("{abc}", "", 0..0);
+        assert_alphanumeric!("abc!", "abc", 0..3);
     }
 
-    // #[test]
-    // fn lex_dimension() {
-    //     use dimensions::Unit;
-    //     macro_rules! assert_dim {
-    //         ($input:expr, $result:expr) => (
-    //             let mut _l = Lexer::new($input);
-    //             assert_eq!(_l.dimension().unwrap(), Some(Unit::Px($result)));
-    //         )
-    //     }
+    #[test]
+    fn lex_spans() {
+        // `\frac` spans the backslash and the name, not the whitespace after it.
+        let mut lex = Lexer::new(r"\frac {1}{2}");
+        assert_eq!(lex.current, Token::Command("frac"));
+        assert_eq!(lex.span(), 0..5);
+        assert_eq!(lex.token_info().text, r"\frac");
 
-    //     assert_dim!(r"123 abc", 123.0);
-    //     assert_dim!(r"1.23 abc", 1.23);
-    //     assert_dim!(r"- 1.23 123", -1.23);
-    //     assert_dim!(r"+1.34 134", 1.34);
-    //     assert_dim!("-   12", -12.0);
-    //     assert_dim!("+   12", 12.0);
-    //     assert_dim!("-  .12", -0.12);
-    //     assert_dim!("00.123000", 0.123);
-    //     assert_dim!("001.10000", 1.1);
-    // }
+        lex.next();
+        assert_eq!(lex.current, Token::Symbol('{'));
+        assert_eq!(lex.span(), 6..7);
+        assert_eq!(lex.prev_span(), 0..5);
+
+        lex.next();
+        assert_eq!(lex.current, Token::Symbol('1'));
+        assert_eq!(lex.span(), 7..8);
+        assert_eq!(lex.prev_span(), 6..7);
+
+        // A whitespace token spans its whole run.
+        let mut lex = Lexer::new("x  ");
+        assert_eq!(lex.span(), 0..1);
+        lex.next();
+        assert_eq!(lex.current, Token::WhiteSpace);
+        assert_eq!(lex.span(), 1..3);
+        assert_eq!(lex.token_info().text, "  ");
+
+        // The end of input is an empty span at the end of the input.
+        lex.next();
+        assert_eq!(lex.current, Token::EOF);
+        assert_eq!(lex.span(), 3..3);
+        assert_eq!(lex.token_info().text, "");
+    }
 }
