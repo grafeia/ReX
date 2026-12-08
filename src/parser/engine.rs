@@ -1,4 +1,5 @@
-use crate::error::{ParseError, ParseResult};
+use crate::error::{ExcessScripts, MismatchedEnvironment, MissingArgument, NameInfo, ParseError,
+                   ParseErrorKind, ParseResult, ScriptKind, Span};
 use crate::font::{Style, style_symbol, AtomType};
 use crate::lexer::{Lexer, Token};
 use crate::parser::{
@@ -10,7 +11,7 @@ use crate::functions::get_command;
 use crate::environments::Environment;
 use crate::dimensions::*;
 
-pub fn expression_until_opt<'a>(lex: &mut Lexer<'a>, local: Style, end: Option<Token>) -> ParseResult<'a, Vec<ParseNode>> {
+pub fn expression_until_opt<'a>(lex: &mut Lexer<'a>, local: Style, end: Option<Token>) -> ParseResult<Vec<ParseNode>> {
     let mut ml: Vec<ParseNode> = Vec::new();
     loop {
         // TODO: Handle INFIX operators here, once we support them.
@@ -35,7 +36,9 @@ pub fn expression_until_opt<'a>(lex: &mut Lexer<'a>, local: Style, end: Option<T
             // At this point, if the current `Token` is a Command,
             // then it must be an unrecognized Command.
             if let Token::Command(cmd) = lex.current {
-                return Err(ParseError::UnrecognizedCommand(cmd.into()));
+                let span = Span::from(lex.span());
+                let name = NameInfo { name: cmd.to_string(), span };
+                return Err(ParseError::new(ParseErrorKind::UnrecognizedCommand(name), span));
             }
         }
 
@@ -50,7 +53,9 @@ pub fn expression_until_opt<'a>(lex: &mut Lexer<'a>, local: Style, end: Option<T
             Some(n) => ml.push(n),
             None => {
                 match lex.current {
-                    Token::Symbol(c) => return Err(ParseError::UnrecognizedSymbol(c)),
+                    Token::Symbol(c) => {
+                        return Err(lex.error(ParseErrorKind::UnrecognizedSymbol { symbol: c }))
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -59,14 +64,14 @@ pub fn expression_until_opt<'a>(lex: &mut Lexer<'a>, local: Style, end: Option<T
     Ok(ml)
 }
 
-pub fn expression_until<'a>(lex: &mut Lexer<'a>, local: Style, end: Token) -> ParseResult<'a, Vec<ParseNode>> {
+pub fn expression_until<'a>(lex: &mut Lexer<'a>, local: Style, end: Token) -> ParseResult<Vec<ParseNode>> {
     expression_until_opt(lex, local, Some(end))
 }
 
 /// This function is served as an entry point to parsing input.
 /// It can also be used to parse sub-expressions (or more formally known
 /// as `mathlists`) which occur when parsing groups; ie: `{<expression>}`.
-pub fn expression<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Vec<ParseNode>> {
+pub fn expression<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<Vec<ParseNode>> {
     expression_until_opt(lex, local, None)
 }
 
@@ -74,44 +79,66 @@ pub fn expression<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Vec<
 /// node to process.  Post-fix processing only occurs while processing expressions
 /// (for example, inside a group). In particular, `\hat 2^2` will parse as
 /// `\hat{2}^2` and not `\hat{2^2}`.
-fn postfix<'a>(lex: &mut Lexer<'a>, local: Style, mut prev: Option<ParseNode>) -> ParseResult<'a, Option<ParseNode>> {
+fn postfix<'a>(lex: &mut Lexer<'a>, local: Style, mut prev: Option<ParseNode>) -> ParseResult<Option<ParseNode>> {
     let mut superscript = None;
     let mut subscript = None;
+    // Where each script was written, so a doubled one can point at both.
+    let mut superscript_span: Option<Span> = None;
+    let mut subscript_span: Option<Span> = None;
     loop {
         lex.consume_whitespace();
         match lex.current {
             Token::Symbol('_') => {
+                let span = Span::from(lex.span());
                 lex.next();
                 // If we already have a subscript, bail.
-                if subscript.is_some() {
-                    return Err(ParseError::ExcessiveSubscripts);
+                if let Some(first) = subscript_span {
+                    let scripts = ExcessScripts {
+                        script: ScriptKind::Sub,
+                        first,
+                        second: span,
+                    };
+                    return Err(ParseError::new(ParseErrorKind::ExcessiveSubscripts(scripts), span));
                 }
+                subscript_span = Some(span);
                 subscript = Some(required_argument(lex, local)?);
             }
             Token::Symbol('^') => {
+                let span = Span::from(lex.span());
                 lex.next();
                 // If we already have a superscript, bail.
-                if superscript.is_some() {
-                    return Err(ParseError::ExcessiveSuperscripts);
+                if let Some(first) = superscript_span {
+                    let scripts = ExcessScripts {
+                        script: ScriptKind::Super,
+                        first,
+                        second: span,
+                    };
+                    return Err(ParseError::new(ParseErrorKind::ExcessiveSuperscripts(scripts), span));
                 }
+                superscript_span = Some(span);
                 superscript = Some(required_argument(lex, local)?);
             }
-            Token::Command("limits") => {
+            Token::Command(cmd) if cmd == "limits" || cmd == "nolimits" => {
+                let span = Span::from(lex.span());
+                let name = NameInfo { name: cmd.to_string(), span };
+                let limits = cmd == "limits";
                 lex.next();
-                let op = prev.as_mut().ok_or(ParseError::LimitsMustFollowOperator)?;
+                let op = match prev.as_mut() {
+                    Some(op) => op,
+                    None => {
+                        return Err(ParseError::new(
+                            ParseErrorKind::LimitsMustFollowOperator(name),
+                            span,
+                        ))
+                    }
+                };
                 if let AtomType::Operator(_) = op.atom_type() {
-                    op.set_atom_type(AtomType::Operator(true));
+                    op.set_atom_type(AtomType::Operator(limits));
                 } else {
-                    return Err(ParseError::LimitsMustFollowOperator);
-                }
-            }
-            Token::Command("nolimits") => {
-                lex.next();
-                let op = prev.as_mut().ok_or(ParseError::LimitsMustFollowOperator)?;
-                if let AtomType::Operator(_) = op.atom_type() {
-                    op.set_atom_type(AtomType::Operator(false));
-                } else {
-                    return Err(ParseError::LimitsMustFollowOperator);
+                    return Err(ParseError::new(
+                        ParseErrorKind::LimitsMustFollowOperator(name),
+                        span,
+                    ));
                 }
             }
             _ => break,
@@ -131,7 +158,7 @@ fn postfix<'a>(lex: &mut Lexer<'a>, local: Style, mut prev: Option<ParseNode>) -
 
 /// Theses commands may change the state of the parser.  This includes
 /// font style and weight changes.
-pub fn state_change<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<'a, Option<Vec<ParseNode>>> {
+pub fn state_change<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<Option<Vec<ParseNode>>> {
     use crate::font::Family;
     if let Token::Command(cmd) = lex.current {
         let new_style = match cmd {
@@ -148,6 +175,7 @@ pub fn state_change<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<'a, Op
         };
 
         lex.next();
+        lex.cmd_span = Span::from(lex.prev_span());
         return required_argument(lex, new_style).map(Some);
     }
 
@@ -158,11 +186,14 @@ pub fn state_change<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<'a, Op
 /// typesetting system.  It tires to include a large portion of the TeX primitives,
 /// along with the most useful primitives you find from amsmath and LaTeX.
 /// This function can error while parsing macro arguments.
-pub fn command<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Option<ParseNode>> {
+pub fn command<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<Option<ParseNode>> {
     if let Token::Command(cmd) = lex.current {
         match get_command(cmd) {
             Some(ref cmd) => {
                 lex.next();
+                // The arguments are parsed by the command's own body, so record
+                // which command they belong to before descending.
+                lex.cmd_span = Span::from(lex.prev_span());
                 cmd.parse(lex, local).map(Some)
             }
             None => Ok(None),
@@ -172,39 +203,93 @@ pub fn command<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Option<
     }
 }
 
+/// Parse the delimiter that follows `\left` or `\right`.
+///
+/// `open` says which of the two it is: an opening delimiter, or a closing one.
+/// The span of the error is the token that should have been the delimiter, or,
+/// when the input ends there, an empty span at the end of the input.
+fn delimiter<'a>(lex: &mut Lexer<'a>, local: Style, open: bool) -> ParseResult<Symbol> {
+    // Where the thing that should have been a delimiter starts, for the errors.
+    let start = lex.token_info();
+    let node = match symbol(lex, local)? {
+        Some(node) => node,
+        None if lex.current == Token::EOF => {
+            return Err(ParseError::new(ParseErrorKind::UnexpectedEnd, lex.span()))
+        }
+        None => {
+            let span = start.span;
+            return Err(ParseError::new(ParseErrorKind::ExpectedSymbol(start), span));
+        }
+    };
+    // `symbol` consumed the token, so this is where it was.
+    let span = Span::from(lex.prev_span());
+
+    match node {
+        ParseNode::Symbol(sym) => {
+            let is_delimiter = sym.atom_type == AtomType::Fence
+                || sym.codepoint == '.'
+                || if open {
+                    sym.atom_type == AtomType::Open
+                } else {
+                    sym.atom_type == AtomType::Close
+                };
+
+            if is_delimiter {
+                Ok(sym)
+            } else if open {
+                Err(ParseError::new(ParseErrorKind::ExpectedOpen(sym.into()), span))
+            } else {
+                Err(ParseError::new(ParseErrorKind::ExpectedClose(sym.into()), span))
+            }
+        }
+        // An accent or a group is not a delimiter, however it parsed.
+        _ => {
+            let span = start.span;
+            Err(ParseError::new(ParseErrorKind::ExpectedDelimiter { found: start }, span))
+        }
+    }
+}
+
 /// Parse an implicit group.  For example `\left ... \right` is an implicit group.
 /// This is one point where we will deviate from TeX a little bit.  We won't
 /// characterize every command that will start a new implicit group
 /// (for instance, `\frac`).
-pub fn implicit_group<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Option<ParseNode>> {
+pub fn implicit_group<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<Option<ParseNode>> {
     let token = lex.current;
 
     if token == Token::Command("left") {
         lex.next();
-        let left = symbol(lex, local)?
-            .ok_or(ParseError::ExpectedSymbol(lex.current.into()))?
-            .expect_left()?;
+        let left = delimiter(lex, local, true)?;
 
         let inner = expression(lex, local)?;
-        lex.current.expect_command("right")?;
+        lex.expect_command("right")?;
         lex.next();
-        let right = symbol(lex, local)?
-            .ok_or(ParseError::ExpectedSymbol(lex.current.into()))?
-            .expect_right()?;
+        let right = delimiter(lex, local, false)?;
 
         Ok(Some(delimited!(left, right, inner)))
     } else if token == Token::Command("begin") {
+        let begin_span = Span::from(lex.span());
         lex.next();
+        lex.cmd_span = begin_span;
         let env = required_group_with(lex, local, environment_name)?;
+        let opener = Span::new(begin_span.start, Span::from(lex.prev_span()).end);
         let node = env.parse(lex, local)?;
         // Environment parsers are required to quit parsing on `\end`.
         // The current token should be this `\end`.
+        let end_span = Span::from(lex.span()).start;
         lex.next();
         let end = required_group_with(lex, local, environment_name)?;
-
+        let closer = Span::new(end_span, Span::from(lex.prev_span()).end);
         if env != end {
-            panic!("env: {:?} != end: {:?}", env, end);
-            // return Err(ParseError::Todo);
+            let mismatch = MismatchedEnvironment {
+                opened: env.name().to_string(),
+                closed: end.name().to_string(),
+                opener,
+            };
+            return Err(ParseError::new(
+                ParseErrorKind::MismatchedEnvironment(mismatch),
+                closer,
+            ));
         }
 
         Ok(Some(node))
@@ -217,11 +302,18 @@ pub fn implicit_group<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, 
 /// This function will return `Ok(None)` if it does not find a `{`,
 /// and will `Err` if it finds a `{` with no terminating `}`, or if
 /// there is a syntax error from within `<expression>`.
-pub fn group<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Option<ParseNode>> {
+pub fn group<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<Option<ParseNode>> {
     if lex.current == Token::Symbol('{') {
+        let open = lex.span().start;
         lex.next();
         let inner = expression(lex, local)?;
-        lex.current.expect_symbol('}')?;
+        if lex.current != Token::Symbol('}') {
+            // Everything from the `{` on is unterminated: underline all of it.
+            return Err(ParseError::new(
+                ParseErrorKind::NoClosingBracket,
+                Span::new(open, lex.input.len()),
+            ));
+        }
         lex.next();
         Ok(Some(ParseNode::Group(inner)))
     } else {
@@ -235,7 +327,7 @@ pub fn group<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Option<Pa
 /// Note: there are some `char` inputs that don't work here.  For instance,
 /// `{` will not be recognized here and will therefore ParseResult in an `None`.
 /// In particular a group should be parsed before a `symbol`.
-pub fn symbol<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Option<ParseNode>> {
+pub fn symbol<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<Option<ParseNode>> {
     match lex.current {
         Token::Command(cs) => {
             if let Some(sym) = Symbol::from_name(cs) {
@@ -270,7 +362,11 @@ pub fn symbol<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Option<P
 /// A macro argument will consume a single token, unless the next token starts a group
 /// `{<expression>}`. In which case, a `required_argument` will strip the surrounding
 /// `{` `}`.  Provided that a custom parser is required, use `require_argument_with`.
-pub fn required_argument<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, Vec<ParseNode>> {
+///
+/// If there is no argument, the error points at the token that was there instead,
+/// or at an empty range at the end of the input when the input ended there; the
+/// command it belonged to is the one whose body is being parsed (`lex.cmd_span`).
+pub fn required_argument<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<Vec<ParseNode>> {
     lex.consume_whitespace();
     let opt_node = alt!(group(lex, local), command(lex, local), symbol(lex, local));
 
@@ -281,7 +377,15 @@ pub fn required_argument<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'
             // Check for a state change perhaps, otherwise we don't know.
             match state_change(lex, local)? {
                 Some(nodes) => Ok(nodes),
-                _ => Err(ParseError::RequiredMacroArg),
+                _ => {
+                    let missing = MissingArgument {
+                        command: lex.cmd_name().to_string(),
+                        command_span: lex.cmd_span,
+                        needed: 1,
+                        got: 0,
+                    };
+                    Err(lex.error(ParseErrorKind::RequiredMacroArg(missing)))
+                }
             }
         }
     }
@@ -290,8 +394,8 @@ pub fn required_argument<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'
 /// This method is similar to `required_argument`, but instead uses a custom parser.
 /// For instance, `\color{#012345}{<expression>}` uses a custom parser to parse
 /// the color token `#012345`.
-pub fn required_argument_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F) -> ParseResult<'a, O>
-    where F: FnOnce(&mut Lexer<'a>, Style) -> ParseResult<'a, O>
+pub fn required_argument_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F) -> ParseResult<O>
+    where F: FnOnce(&mut Lexer<'a>, Style) -> ParseResult<O>
 {
     lex.consume_whitespace();
     if lex.current == Token::Symbol('{') {
@@ -299,7 +403,7 @@ pub fn required_argument_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F)
         lex.consume_whitespace();
         let parsed = f(lex, local)?;
         lex.consume_whitespace();
-        lex.current.expect_symbol('}')?;
+        lex.expect_symbol('}')?;
         lex.next();
         Ok(parsed)
     } else {
@@ -307,8 +411,8 @@ pub fn required_argument_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F)
     }
 }
 
-pub fn required_group_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F) -> ParseResult<'a, O>
-    where F: FnOnce(&mut Lexer<'a>, Style) -> ParseResult<'a, O>
+pub fn required_group_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F) -> ParseResult<O>
+    where F: FnOnce(&mut Lexer<'a>, Style) -> ParseResult<O>
 {
     lex.consume_whitespace();
     if lex.current == Token::Symbol('{') {
@@ -316,16 +420,22 @@ pub fn required_group_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F) ->
         lex.consume_whitespace();
         let parsed = f(lex, local)?;
         lex.consume_whitespace();
-        lex.current.expect_symbol('}')?;
+        lex.expect_symbol('}')?;
         lex.next();
         Ok(parsed)
     } else {
-        Err(ParseError::RequiredMacroArg)
+        let missing = MissingArgument {
+            command: lex.cmd_name().to_string(),
+            command_span: lex.cmd_span,
+            needed: 1,
+            got: 0,
+        };
+        Err(lex.error(ParseErrorKind::RequiredMacroArg(missing)))
     }
 }
 
-pub fn optional_argument_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F) -> ParseResult<'a, Option<O>>
-    where F: for<'l> FnOnce(&'l mut Lexer<'a>, Style) -> ParseResult<'a, Option<O>>
+pub fn optional_argument_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F) -> ParseResult<Option<O>>
+    where F: for<'l> FnOnce(&'l mut Lexer<'a>, Style) -> ParseResult<Option<O>>
 {
     lex.consume_whitespace();
     if lex.current == Token::Symbol('[') {
@@ -333,7 +443,7 @@ pub fn optional_argument_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F)
         lex.consume_whitespace();
         let parsed = f(lex, local)?;
         lex.consume_whitespace();
-        lex.current.expect_symbol(']')?;
+        lex.expect_symbol(']')?;
         lex.next();
         Ok(parsed)
     } else {
@@ -347,20 +457,26 @@ pub fn optional_argument_with<'a, F, O>(lex: &mut Lexer<'a>, local: Style, f: F)
 /// otherwise it will return `Ok`.
 ///
 /// This function _will_ advance the lexer.
-pub fn expect_type<'a>(lex: &mut Lexer<'a>, local: Style, expected: AtomType) -> ParseResult<'a, Symbol> {
+pub fn expect_type<'a>(lex: &mut Lexer<'a>, local: Style, expected: AtomType) -> ParseResult<Symbol> {
     lex.consume_whitespace();
     if let Some(ParseNode::Symbol(sym)) = symbol(lex, local)? {
+        // The symbol was consumed, so this is where it was.
+        let span = lex.prev_span();
         if sym.atom_type == expected {
             Ok(sym)
         } else {
-            Err(ParseError::ExpectedAtomType(expected, sym.atom_type))
+            let kind = ParseErrorKind::ExpectedAtomType {
+                expected: format!("{:?}", expected),
+                found: format!("{:?}", sym.atom_type),
+            };
+            Err(ParseError::new(kind, span))
         }
     } else {
-        Err(ParseError::ExpectedSymbol(lex.current.into()))
+        Err(lex.error(ParseErrorKind::ExpectedSymbol(lex.token_info())))
     }
 }
 
-pub fn dimension<'a>(_: &mut Lexer<'a>, _: Style) -> ParseResult<'a, Unit> {
+pub fn dimension<'a>(_: &mut Lexer<'a>, _: Style) -> ParseResult<Unit> {
     unimplemented!()
 }
 
@@ -371,29 +487,45 @@ pub fn dimension<'a>(_: &mut Lexer<'a>, _: Style) -> ParseResult<'a, Unit> {
 ///  - `transparent`
 
 // TODO: implement parsing for other formats.
-pub fn color<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<'a, RGBA> {
-    let color_str = lex.alphanumeric();
-    let color = RGBA::from_name(color_str)
-        .ok_or_else(|| ParseError::UnrecognizedColor(color_str.into()))?;
-    Ok(color)
+pub fn color<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<RGBA> {
+    let (color_str, span) = lex.alphanumeric();
+    let span = Span::from(span);
+    RGBA::from_name(color_str).ok_or_else(|| {
+        let name = NameInfo {
+            name: color_str.to_string(),
+            span,
+        };
+        ParseError::new(ParseErrorKind::UnrecognizedColor(name), span)
+    })
 }
 
-pub fn environment_name<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<'a, Environment> {
-    let name = lex.alphanumeric();
-    Environment::try_from_str(name)
-        .ok_or(ParseError::Todo)
+pub fn environment_name<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<Environment> {
+    let (name, span) = lex.alphanumeric();
+    let span = Span::from(span);
+    Environment::try_from_str(name).ok_or_else(|| {
+        let info = NameInfo {
+            name: name.to_string(),
+            span,
+        };
+        ParseError::new(ParseErrorKind::UnrecognizedEnvironment(info), span)
+    })
 }
 
 /// This function is the API entry point for parsing tex.
 pub fn parse(input: &str) -> ParseResult<Vec<ParseNode>> {
     let mut lexer = Lexer::new(input);
     let local = Style::new();
-    let ParseResult = expression(&mut lexer, local)?;
+    let nodes = expression(&mut lexer, local)?;
     if lexer.current != Token::EOF {
-        return Err(ParseError::UnexpectedEof(lexer.current.into()));
+        // `}` / `\right` / `\end` / `\cr` that nothing opened.
+        let token = lexer.token_info();
+        return Err(ParseError::new(
+            ParseErrorKind::TrailingToken(token),
+            lexer.span(),
+        ));
     }
 
-    Ok(ParseResult)
+    Ok(nodes)
 }
 
 /// Helper function for determining an atomtype based on a given codepoint.

@@ -1,7 +1,7 @@
 use crate::lexer::{Lexer, Token};
 use crate::font::{Style, AtomType};
 use crate::parser::{self, optional_argument_with, required_argument_with, ParseNode, symbols::Symbol};
-use crate::error::{ParseResult, ParseError};
+use crate::error::{Expected, ParseError, ParseErrorKind, ParseResult};
 
 /// An enumeration of recognized enviornmnets.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -30,9 +30,22 @@ impl Environment {
         }
     }
 
+    /// The name of the environment as it is written in the input.
+    pub fn name(&self) -> &'static str {
+        match *self {
+            Environment::Array => "array",
+            Environment::Matrix => "matrix",
+            Environment::PMatrix => "pmatrix",
+            Environment::BMatrix => "bmatrix",
+            Environment::BbMatrix => "Bmatrix",
+            Environment::VMatrix => "vmatrix",
+            Environment::VvMatrix => "Vmatrix",
+        }
+    }
+
     /// Parse the enviornment for a given `Environment`.  This can be thought
     /// of as a parsing primitive.
-    pub fn parse<'a>(&self, lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, ParseNode> {
+    pub fn parse<'a>(&self, lex: &mut Lexer<'a>, local: Style) -> ParseResult<ParseNode> {
         match *self {
             Environment::Array => array(lex, local),
             Environment::Matrix => matrix(lex, local),
@@ -126,7 +139,7 @@ pub struct Array {
 }
 
 
-fn matrix<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<'a, ParseNode> {
+fn matrix<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<ParseNode> {
     matrix_common(lex, style, None, None)
 }
 
@@ -134,7 +147,7 @@ fn matrix_with<'a>(lex: &mut Lexer<'a>,
                style: Style,
                left_delimiter: char,
                right_delimiter: char)
-               -> ParseResult<'a, ParseNode> {
+               -> ParseResult<ParseNode> {
     matrix_common(lex, style, Some(left_delimiter), Some(right_delimiter))
 }
 
@@ -142,7 +155,7 @@ fn matrix_common<'a>(lex: &mut Lexer<'a>,
                  style: Style,
                  left_delimiter: Option<char>,
                  right_delimiter: Option<char>)
-                 -> ParseResult<'a, ParseNode> {
+                 -> ParseResult<ParseNode> {
     // matrix bodies are paresed like arrays.
     let body = array_body(lex, style)?;
     let left_delimiter = left_delimiter.map(|code| {
@@ -174,7 +187,7 @@ fn matrix_common<'a>(lex: &mut Lexer<'a>,
 ///   - `|` insert a vertical bar at position.
 ///
 /// For example: `\begin{array}{c|c|c}\end{array}`.
-fn array_col<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<'a, ArrayColumnsFormatting> {
+fn array_col<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<ArrayColumnsFormatting> {
     let mut cols = Vec::new();
     let mut current = ArraySingleColumnFormatting::default();
 
@@ -193,7 +206,9 @@ fn array_col<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<'a, ArrayColumnsF
                 lex.pos -= 1; // backtrack the lexer
                 break;
             }
-            _ => return Err(ParseError::Todo),
+            _ => {
+                return Err(lex.error(ParseErrorKind::ExpectedArrayColumn(lex.token_info())));
+            }
         }
 
         cols.push(current);
@@ -215,11 +230,11 @@ fn array_col<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<'a, ArrayColumnsF
 /// of the array to the baseline.
 ///
 /// For example: `\begin{array}[t]{cc}..\end{array}`.
-fn array_pos<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<'a, Option<ArrayVerticalAlign>> {
+fn array_pos<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<Option<ArrayVerticalAlign>> {
     let ret = match lex.current {
         Token::Symbol('t') => Ok(Some(ArrayVerticalAlign::Top)),
         Token::Symbol('b') => Ok(Some(ArrayVerticalAlign::Bottom)),
-        _ => return Err(ParseError::Todo),
+        _ => return Err(lex.error(ParseErrorKind::ExpectedArrayPosition(lex.token_info()))),
     };
 
     lex.next();
@@ -234,7 +249,7 @@ fn array_pos<'a>(lex: &mut Lexer<'a>, _: Style) -> ParseResult<'a, Option<ArrayV
 /// space between the rows.  Note, the last line termination is ignored
 /// if the a line is empty.
 type Expression = Vec<ParseNode>;
-fn array_body<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<'a, Vec<Vec<Expression>>> {
+fn array_body<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<Vec<Vec<Expression>>> {
     let mut rows: Vec<Vec<Expression>> = Vec::new();
     let mut current: Vec<Expression> = Vec::new();
     loop {
@@ -259,7 +274,16 @@ fn array_body<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<'a, Vec<Vec<
                 rows.push(current);
                 current = Vec::new();
             }
-            _ => panic!("Unexpected expression end: {:?}", lex.current),
+            Token::EOF => {
+                return Err(ParseError::new(ParseErrorKind::UnexpectedEnd, lex.span()))
+            }
+            _ => {
+                let expected = Expected {
+                    expected: r"\\".to_string(),
+                    found: lex.token_info(),
+                };
+                return Err(lex.error(ParseErrorKind::ExpectedTokenFound(expected)));
+            }
         }
         lex.next();
     }
@@ -268,7 +292,7 @@ fn array_body<'a>(lex: &mut Lexer<'a>, style: Style) -> ParseResult<'a, Vec<Vec<
 
 /// Parse an array environment.  This method assumes that the lexer is currently
 /// positioned after the `\begin{array}` declaration.
-fn array<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<'a, ParseNode> {
+fn array<'a>(lex: &mut Lexer<'a>, local: Style) -> ParseResult<ParseNode> {
     let pos = optional_argument_with(lex, local, array_pos)?;
     let cols = required_argument_with(lex, local, array_col)?;
     lex.next();

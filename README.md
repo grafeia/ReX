@@ -94,7 +94,8 @@ cargo run --example render --features vello_cpu -- fonts/xits.otf 'x = \frac{-b 
 
 `--example layout_dump` prints the layout tree for a formula, which is where metric
 questions are answered; `--example qc` renders a grid of test formulas (SVG, and also a PNG
-when `vello_cpu` is enabled).
+when `vello_cpu` is enabled). `--example parse_error` takes one formula and prints either
+`ok` or the error snippet and its JSON, which is the whole error API in one place.
 
 # Renderers
 
@@ -111,6 +112,65 @@ Layout is renderer independent: `Renderer::render` walks the layout and calls a 
 be sized (a pixmap, a texture). Glyphs stay `pathfinder_content::Outline`s internally and
 are converted to kurbo paths in `render::bez`; `pathfinder_renderer`, `pathfinder_export`
 and `pathfinder_color` are no longer used.
+
+# Errors
+
+A formula that does not parse comes back as a `ParseError`: the kind of failure
+plus the byte range of the input it is about. Both are data a caller can read,
+match on, or serialise; `Display` only turns them into one line of text.
+
+```rust
+pub struct ParseError {
+    pub kind: ParseErrorKind,
+    pub span: Span,                    // start..end, byte offsets, end exclusive
+}
+
+pub struct Span { pub start: usize, pub end: usize }
+```
+
+`span()` returns the range as `std::ops::Range<usize>`. `Error::span()`, which is
+what layout returns, gives `Option<Range<usize>>`: `None` for layout and font
+errors, which are not about a place in the formula. A kind carries the facts,
+not only a message: an unrecognised command has a `NameInfo { name, span }`, a
+missing macro argument a `MissingArgument { command, command_span, needed, got }`
+naming the command and how many arguments arrived, an environment mismatch a
+`MismatchedEnvironment { opened, closed, opener }` with the span of the opening
+`\begin{...}`, and so on. For a group that is never closed the span runs to the
+end of the input; an error at the end of the input is an empty span there.
+
+`format_error(input, &err)` renders the error the way a compiler does, with the
+message, the line, and the range underlined. Carets count characters, not bytes,
+so a formula with non-ASCII symbols still lines up:
+
+```
+error: unrecognized command `\foo`
+ --> 1:11
+  |
+1 | x = \frac{\foo}{2}
+  |           ^^^^
+```
+
+`examples/render.rs` prints exactly that to stderr and exits non-zero when the
+formula does not parse.
+
+Every error and payload type is `Serialize`, so a front end, an editor or a
+logging pipeline can take the error as JSON instead of parsing the message.
+Kinds are internally tagged with `type`, in snake_case, and the payload fields
+sit next to the tag:
+
+```json
+{"kind":{"type":"unrecognized_command","name":"foo","span":{"start":10,"end":14}},"span":{"start":10,"end":14}}
+```
+
+The JSON above is for that same `x = \frac{\foo}{2}`: the range is the `\foo` in
+it, and the kind carries the name as well as the span, so a caller does not have
+to parse the message to get the facts back.
+
+`ParseError::to_json()` gives that in one line, `to_json_pretty()` with
+indentation. `Error::to_json()` wraps it as `{"parse": {...}}`, or
+`{"layout": {...}}` for a layout or font error. The spans in the JSON are byte
+offsets into the input, as above; line and column are computed from the input by
+`format_error`, since the error does not carry the input text.
 
 # License
 
