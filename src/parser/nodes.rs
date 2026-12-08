@@ -1,6 +1,5 @@
 use crate::dimensions::{Unit};
 use crate::layout::Style;
-use crate::error::{ParseResult, ParseError};
 use super::color::RGBA;
 use crate::environments::Array;
 use crate::font::{AtomType};
@@ -104,32 +103,6 @@ pub enum MathStyle {
 }
 
 impl ParseNode {
-    pub fn expect_left(self) -> ParseResult<'static, Symbol> {
-        if let ParseNode::Symbol(sym) = self {
-            if sym.atom_type == AtomType::Open || sym.atom_type == AtomType::Fence ||
-               sym.codepoint == '.' {
-                return Ok(sym);
-            } else {
-                return Err(ParseError::ExpectedOpen(sym));
-            }
-        } else {
-            unreachable!()
-        }
-    }
-
-    pub fn expect_right(self) -> ParseResult<'static, Symbol> {
-        if let ParseNode::Symbol(sym) = self {
-            if sym.atom_type == AtomType::Close || sym.atom_type == AtomType::Fence ||
-               sym.codepoint == '.' {
-                return Ok(sym);
-            } else {
-                return Err(ParseError::ExpectedClose(sym));
-            }
-        } else {
-            unreachable!()
-        }
-    }
-
     pub fn set_atom_type(&mut self, at: AtomType) {
         match *self {
             ParseNode::Symbol(ref mut sym) => sym.atom_type = at,

@@ -67,7 +67,7 @@ impl Renderer {
             debug: false,
         }
     }
-    pub fn layout<'s, 'a, 'f>(&self, tex: &'s str, layout_settings: LayoutSettings<'a, 'f>) -> Result<Layout<'f>, Error<'s>> {
+    pub fn layout<'a, 'f>(&self, tex: &str, layout_settings: LayoutSettings<'a, 'f>) -> Result<Layout<'f>, Error> {
         use crate::parser::parse;
         use crate::layout::engine::layout;
 
